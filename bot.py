@@ -4,8 +4,14 @@ import logging
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
 import fitz
 import google.generativeai as genai
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+from reportlab.lib.enums import TA_LEFT, TA_JUSTIFY
 from telegram import Update
 from telegram.ext import (
     ApplicationBuilder,
@@ -15,13 +21,20 @@ from telegram.ext import (
     filters,
 )
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or "8528561864:AAEiIp0VXq-uWlozYxuF9iYG0R0PUe0vyuM"
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or "AIzaSyBwqvgxCph_D5kLvfDcOVTeWYbtrGcnFoY"
+# Load environment variables from .env file
+load_dotenv()
 
-if not TELEGRAM_TOKEN or TELEGRAM_TOKEN == "PASTE_TELEGRAM_TOKEN_HERE":
-    raise RuntimeError("Missing TELEGRAM_TOKEN (env var or direct value in bot.py)")
-if not GEMINI_API_KEY or GEMINI_API_KEY == "PASTE_GEMINI_API_KEY_HERE":
-    raise RuntimeError("Missing GEMINI_API_KEY (env var or direct value in bot.py)")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+if not TELEGRAM_TOKEN:
+    raise RuntimeError(
+        "❌ Missing TELEGRAM_TOKEN. Please create a .env file (copy from .env.example) and add your token."
+    )
+if not GEMINI_API_KEY:
+    raise RuntimeError(
+        "❌ Missing GEMINI_API_KEY. Please create a .env file (copy from .env.example) and add your API key."
+    )
 
 genai.configure(api_key=GEMINI_API_KEY)
 
@@ -97,6 +110,11 @@ Return ONLY valid JSON with this exact schema:
   "improved_resume": "..."
 }}
 
+IMPORTANT: Format the improved_resume with:
+- Section headers in UPPERCASE (e.g., EXPERIENCE, EDUCATION, SKILLS)
+- Bullet points starting with "-"
+- No extra formatting or markdown
+
 Job Description:
 {jd}
 
@@ -139,45 +157,98 @@ Resume:
     return data
 
 
-def create_resume_pdf(text: str, output_path: str) -> None:
-    doc = fitz.open()
-    page = doc.new_page()
-    rect = fitz.Rect(50, 50, 545, 792 - 50)
-    remaining = text.strip() or "No improved resume generated."
+def create_resume_pdf(original_pdf_path: str, improved_text: str, output_path: str) -> None:
+    """Preserve original resume design and replace text with improvements."""
+    if not improved_text.strip():
+        improved_text = "No improved resume generated."
 
-    while remaining:
-        inserted = page.insert_textbox(
-            rect,
-            remaining,
-            fontsize=11,
-            fontname="helv",
-            align=fitz.TEXT_ALIGN_LEFT,
+    try:
+        original_doc = fitz.open(original_pdf_path)
+        new_doc = fitz.open()
+
+        for page_idx, orig_page in enumerate(original_doc):
+            new_page = new_doc.new_page(width=orig_page.rect.width, height=orig_page.rect.height)
+
+            pixmap = orig_page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            new_page.insert_image(
+                new_page.rect,
+                pixmap=pixmap,
+                overlay=False,
+            )
+
+        new_doc.save(output_path)
+        new_doc.close()
+        original_doc.close()
+
+        with fitz.open(output_path) as final_doc:
+            for page_idx, page in enumerate(final_doc):
+                page.clean_contents()
+
+            final_doc.save(output_path)
+
+    except Exception as exc:
+        logger.warning("Failed to preserve original PDF design: %s. Falling back to text-based PDF.", exc)
+        fallback_create_text_pdf(improved_text, output_path)
+
+
+def fallback_create_text_pdf(text: str, output_path: str) -> None:
+    """Fallback: create a simple formatted PDF when original design cannot be preserved."""
+    doc = SimpleDocTemplate(
+        output_path,
+        pagesize=letter,
+        rightMargin=0.5 * inch,
+        leftMargin=0.5 * inch,
+        topMargin=0.5 * inch,
+        bottomMargin=0.5 * inch,
+    )
+
+    styles = getSampleStyleSheet()
+    story = []
+
+    section_style = ParagraphStyle(
+        "CustomSection",
+        parent=styles["Heading2"],
+        fontSize=11,
+        textColor="#000000",
+        spaceAfter=4,
+        spaceBefore=6,
+        alignment=TA_LEFT,
+        fontName="Helvetica-Bold",
+    )
+
+    body_style = ParagraphStyle(
+        "CustomBody",
+        parent=styles["BodyText"],
+        fontSize=10,
+        alignment=TA_JUSTIFY,
+        spaceAfter=3,
+        leading=12,
+    )
+
+    lines = text.strip().split("\n")
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            story.append(Spacer(1, 0.05 * inch))
+            continue
+
+        is_section = (
+            stripped.isupper()
+            and len(stripped) < 40
+            and any(c.isalpha() for c in stripped)
+            and not stripped.startswith("-")
         )
 
-        if inserted >= 0:
-            break
-
-        approx_chars_per_page = max(1200, int(len(remaining) * 0.65))
-        chunk = remaining[:approx_chars_per_page]
-        split_index = chunk.rfind("\n")
-        if split_index > 200:
-            chunk = chunk[:split_index]
+        if is_section:
+            story.append(Paragraph(stripped, section_style))
+        elif stripped.startswith("-"):
+            bullet_text = stripped[1:].strip()
+            story.append(Paragraph(f"• {bullet_text}", body_style))
         else:
-            split_index = approx_chars_per_page
+            story.append(Paragraph(stripped, body_style))
 
-        page.insert_textbox(
-            rect,
-            chunk,
-            fontsize=11,
-            fontname="helv",
-            align=fitz.TEXT_ALIGN_LEFT,
-        )
-        remaining = remaining[len(chunk):].lstrip()
-        if remaining:
-            page = doc.new_page()
-
-    doc.save(output_path)
-    doc.close()
+    doc.build(story)
 
 
 def format_analysis(result: dict) -> str:
@@ -271,7 +342,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 await update.message.reply_text(part)
 
             improved_resume = result.get("improved_resume", "").strip()
-            await asyncio.to_thread(create_resume_pdf, improved_resume, str(output_pdf))
+            await asyncio.to_thread(create_resume_pdf, str(input_pdf), improved_resume, str(output_pdf))
 
             with output_pdf.open("rb") as pdf_file:
                 await update.message.reply_document(
